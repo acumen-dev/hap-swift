@@ -25,7 +25,7 @@ let package = Package(
         .library(name: "HAPSwift", targets: ["HAPSwift"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/acumen-dev/mdns-swift.git", from: "1.0.0"),
+        .package(url: "https://github.com/acumen-dev/mdns-swift.git", from: "1.2.1"),
         .package(url: "https://github.com/apple/swift-crypto.git", from: "4.0.0"),
         .package(url: "https://github.com/apple/swift-log.git", from: "1.0.0"),
         .package(url: "https://github.com/apple/swift-nio.git", from: "2.65.0"),
@@ -70,6 +70,7 @@ let package = Package(
             name: "HAPApple",
             dependencies: [
                 "HAPTransport",
+                .product(name: "MDNSCore", package: "mdns-swift"),
                 .product(name: "MDNSApple", package: "mdns-swift"),
                 .product(name: "Logging", package: "swift-log"),
             ]
@@ -81,6 +82,7 @@ let package = Package(
             name: "HAPLinux",
             dependencies: [
                 "HAPTransport",
+                .product(name: "MDNSCore", package: "mdns-swift"),
                 .product(name: "MDNSLinux", package: "mdns-swift"),
                 .product(name: "NIOCore", package: "swift-nio"),
                 .product(name: "NIOPosix", package: "swift-nio"),
@@ -105,8 +107,38 @@ let package = Package(
 
         // MARK: - Tests
 
+        // A HomeKit controller simulator and fakes shared by the test targets.
+        .target(
+            name: "HAPTestSupport",
+            dependencies: [
+                "HAPCore",
+                "HAPCrypto",
+                "HAPTransport",
+                .product(name: "Crypto", package: "swift-crypto"),
+                .product(name: "MDNSCore", package: "mdns-swift"),
+            ],
+            path: "Tests/HAPTestSupport"
+        ),
+
         .testTarget(name: "HAPCoreTests",      dependencies: ["HAPCore"]),
         .testTarget(name: "HAPCryptoTests",    dependencies: ["HAPCrypto"]),
-        .testTarget(name: "HAPTransportTests", dependencies: ["HAPTransport"]),
+        .testTarget(name: "HAPTransportTests", dependencies: ["HAPTransport", "HAPTestSupport"]),
+
+        // Both TCP transports over loopback, driven by the controller simulator.
+        .testTarget(
+            name: "HAPServerTests",
+            dependencies: [
+                "HAPCore",
+                "HAPCrypto",
+                "HAPTransport",
+                "HAPTestSupport",
+                "HAPLinux",
+                .target(name: "HAPApple",
+                        condition: .when(platforms: [.macOS, .iOS, .tvOS, .watchOS, .visionOS])),
+                .product(name: "MDNSCore", package: "mdns-swift"),
+                .product(name: "NIOCore", package: "swift-nio"),
+                .product(name: "NIOPosix", package: "swift-nio"),
+            ]
+        ),
     ]
 )

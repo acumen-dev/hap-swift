@@ -7,51 +7,24 @@ import HAPCrypto
 
 // MARK: - HAPSession
 
+/// An encrypted HAP session as an actor. See ``HAPSessionCipher`` for the frame format.
 public actor HAPSession {
-    private var readKey: SymmetricKey?
-    private var writeKey: SymmetricKey?
-    private var readCounter: UInt64 = 0
-    private var writeCounter: UInt64 = 0
+    private var cipher: HAPSessionCipher?
 
-    public var isEncrypted: Bool { readKey != nil }
+    public var isEncrypted: Bool { cipher != nil }
 
     public init() {}
 
     public func establishSession(readKey: SymmetricKey, writeKey: SymmetricKey) {
-        self.readKey = readKey
-        self.writeKey = writeKey
-        self.readCounter = 0
-        self.writeCounter = 0
+        cipher = HAPSessionCipher(readKey: readKey, writeKey: writeKey)
     }
 
     // MARK: - Encrypt
 
-    /// Encrypts plaintext into a HAP session frame.
-    ///
-    /// HAP spec §5.5.5 frame layout:
-    /// ```
-    /// [2-byte LE: plaintext length N] [N bytes: ChaCha20 ciphertext] [16 bytes: Poly1305 tag]
-    /// ```
-    /// The 2-byte length header is used as the AAD (additional authenticated data) for
-    /// ChaCha20-Poly1305, so it is integrity-protected alongside the ciphertext.
+    /// Encrypts plaintext into a HAP session frame (HAP spec §5.5.5).
     public func encrypt(_ plaintext: Data) throws -> Data {
-        guard let writeKey else { throw HAPCryptoError.encryptionFailed }
-
-        // Build 2-byte LE PLAINTEXT length — this is both the frame header and the AAD.
-        let plaintextLength = UInt16(plaintext.count)
-        var aad = Data(count: 2)
-        aad[0] = UInt8(plaintextLength & 0xFF)
-        aad[1] = UInt8(plaintextLength >> 8)
-
-        let nonce = HAPEncryption.buildNonce(counter: writeCounter)
-        let ciphertextAndTag = try HAPEncryption.encrypt(plaintext: plaintext, key: writeKey, nonce: nonce, aad: aad)
-
-        // Frame: [2-byte header (AAD)] + [ciphertext + 16-byte tag]
-        var frame = aad
-        frame.append(ciphertextAndTag)
-
-        self.writeCounter += 1
-        return frame
+        guard cipher != nil else { throw HAPCryptoError.encryptionFailed }
+        return try cipher!.encrypt(plaintext)
     }
 
     // MARK: - Decrypt
@@ -60,28 +33,8 @@ public actor HAPSession {
     ///
     /// Returns decrypted plaintext if a complete frame is available, `nil` if more data is needed.
     /// Throws `HAPCryptoError.decryptionFailed` if the frame is present but authentication fails.
-    ///
-    /// HAP spec §5.5.5: the 2-byte LE **plaintext** length is the frame header and is used as AAD.
-    /// Total frame size = 2 (header) + N (ciphertext) + 16 (auth tag).
     public func decryptFrame(from buffer: inout Data) throws -> Data? {
-        guard let readKey else { throw HAPCryptoError.decryptionFailed }
-        guard buffer.count >= 2 else { return nil }
-
-        // Header encodes PLAINTEXT length N; ciphertext occupies N bytes, auth tag 16 bytes.
-        let plaintextLength = Int(buffer[buffer.startIndex]) | (Int(buffer[buffer.startIndex + 1]) << 8)
-        let totalFrameSize = 2 + plaintextLength + 16
-
-        guard buffer.count >= totalFrameSize else { return nil }  // incomplete frame — wait
-
-        let aad = Data(buffer[buffer.startIndex ..< buffer.startIndex + 2])
-        let ciphertextAndTag = Data(buffer[buffer.startIndex + 2 ..< buffer.startIndex + totalFrameSize])
-
-        let nonce = HAPEncryption.buildNonce(counter: readCounter)
-        let plaintext = try HAPEncryption.decrypt(ciphertext: ciphertextAndTag, key: readKey, nonce: nonce, aad: aad)
-
-        self.readCounter += 1
-        buffer.removeFirst(totalFrameSize)
-
-        return plaintext
+        guard cipher != nil else { throw HAPCryptoError.decryptionFailed }
+        return try cipher!.decryptFrame(from: &buffer)
     }
 }

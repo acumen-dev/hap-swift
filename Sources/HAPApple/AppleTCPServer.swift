@@ -5,251 +5,116 @@
 import Foundation
 import Network
 import Logging
+import Synchronization
 import HAPCore
 import HAPCrypto
 import HAPTransport
 
-// MARK: - HAPConnectionContext
-
-/// Per-connection state: own state machines, session, and receive buffer.
-///
-/// Using an actor serialises buffer mutations and ensures the encrypted/plain
-/// transition happens atomically with respect to incoming data.
-private actor HAPConnectionContext {
-    var buffer = Data()
-    let session = HAPSession()
-    let charProtocol: CharacteristicProtocol
-    let pairVerifyStateMachine: PairVerifyStateMachine
-    let connectionID: Int
-    init(
-        bridge: HAPBridge,
-        setupCode: String,
-        identity: HAPIdentity,
-        pairingStore: any PairingStore,
-        deviceID: String,
-        connectionID: Int,
-        onPairingChange: (@Sendable () async -> Void)? = nil
-    ) {
-        self.connectionID = connectionID
-        let pairing = PairingStateMachine(
-            setupCode: setupCode, identity: identity, pairingStore: pairingStore, deviceID: deviceID
-        )
-        let pairVerify = PairVerifyStateMachine(
-            identity: identity, pairingStore: pairingStore, deviceID: deviceID
-        )
-        self.pairVerifyStateMachine = pairVerify
-        self.charProtocol = CharacteristicProtocol(
-            bridge: bridge,
-            pairingStateMachine: pairing,
-            pairVerifyStateMachine: pairVerify,
-            pairingStore: pairingStore,
-            identity: identity,
-            connectionID: connectionID,
-            onPairingChange: onPairingChange
-        )
-    }
-
-    // MARK: - Outgoing encryption (for event notifications)
-
-    /// Encrypt an outgoing EVENT payload using this connection's session keys.
-    /// Returns nil if the session is not yet encrypted (pre-pair-verify).
-    func encryptOutgoing(_ data: Data, logger: Logger, connectionID: Int) async -> Data? {
-        guard await session.isEncrypted else { return nil }
-        do {
-            return try await session.encrypt(data)
-        } catch {
-            logger.debug("Connection \(connectionID): event encryption failed: \(error)")
-            return nil
-        }
-    }
-
-    // MARK: - Data processing
-
-    /// Append newly-received bytes to the buffer and process as many complete
-    /// frames as possible.  Returns a list of raw byte blobs to send back.
-    func process(incoming data: Data, logger: Logger, connectionID: Int) async -> [Data] {
-        buffer.append(data)
-        var outgoing: [Data] = []
-
-        while !buffer.isEmpty {
-            if await session.isEncrypted {
-                // --- Encrypted phase ---
-                // Snapshot the buffer into a local copy (required because actor-isolated
-                // properties cannot be passed inout across actor hops).  Only the consumed
-                // prefix is removed from self.buffer after the call, so any bytes appended
-                // by a concurrent task during the await are preserved.
-                let bytesAvailable = buffer.count
-                logger.trace("Connection \(connectionID): encrypted data received (\(bytesAvailable) bytes buffered)")
-                var localBuffer = buffer
-                let plaintext: Data
-                do {
-                    guard let decrypted = try await session.decryptFrame(from: &localBuffer) else {
-                        logger.trace("Connection \(connectionID): incomplete encrypted frame, waiting for more data")
-                        break // incomplete frame — wait for more data
-                    }
-                    plaintext = decrypted
-                } catch {
-                    logger.error("Connection \(connectionID): session decrypt failed (frame format or key mismatch): \(error)")
-                    break
-                }
-                let consumed = bytesAvailable - localBuffer.count
-                buffer.removeFirst(consumed)
-                logger.debug("Connection \(connectionID): decrypted \(plaintext.count) bytes (\(consumed) bytes consumed)")
-
-                guard let request = HTTPProtocol.parseRequest(from: plaintext) else {
-                    logger.debug("Connection \(connectionID): failed to parse decrypted request (\(plaintext.count) bytes plaintext)")
-                    break
-                }
-
-                let response: HTTPResponse
-                do {
-                    response = try await charProtocol.handleRequest(request)
-                } catch {
-                    logger.error("Connection \(connectionID): request handler error: \(error)")
-                    response = HTTPProtocol.errorResponse(status: 500, message: "Internal Server Error")
-                }
-
-                let responseData = HTTPProtocol.serializeResponse(response)
-                do {
-                    let encrypted = try await session.encrypt(responseData)
-                    outgoing.append(encrypted)
-                } catch {
-                    logger.error("Connection \(connectionID): response encryption failed: \(error)")
-                }
-
-            } else {
-                // --- Plaintext phase (pair-setup / pair-verify) ---
-                guard let request = HTTPProtocol.parseRequest(from: buffer) else {
-                    break // incomplete or unparseable — wait for more data
-                }
-
-                // Consume the request from the buffer.
-                // HTTPProtocol.parseRequest does not report how many bytes it consumed,
-                // so we clear the whole buffer — during the plaintext phase iOS sends
-                // exactly one request and waits for a full response before sending the next.
-                buffer.removeAll()
-
-                let response: HTTPResponse
-                do {
-                    response = try await charProtocol.handleRequest(request)
-                } catch {
-                    logger.error("Connection \(connectionID): request handler error: \(error)")
-                    response = HTTPProtocol.errorResponse(status: 500, message: "Internal Server Error")
-                }
-
-                let responseData = HTTPProtocol.serializeResponse(response)
-                outgoing.append(responseData)
-
-                // If pair-verify just completed (M4 sent), promote this connection
-                // to encrypted mode.  All subsequent data from iOS will be encrypted.
-                if let keys = await pairVerifyStateMachine.sessionKeys() {
-                    await session.establishSession(readKey: keys.readKey, writeKey: keys.writeKey)
-                    logger.info("Connection \(connectionID): session encryption established")
-                }
-            }
-        }
-
-        return outgoing
-    }
-}
-
 // MARK: - AppleTCPServer
 
-public final class AppleTCPServer: HAPServer, @unchecked Sendable {
-    private let lock = NSLock()
-    private var listener: NWListener?
-    private var connections: [Int: NWConnection] = [:]
-    private var contexts: [Int: HAPConnectionContext] = [:]
-    private var nextConnectionID = 0
+/// HAP TCP server on Network.framework. Each accepted connection is handled by a
+/// ``HAPConnection`` from ``connections``.
+public final class AppleTCPServer: HAPServer, HAPConnectionServer, Sendable {
+    public let connections: HAPConnectionRegistry
+    private let host: String?
     private let logger: Logger
+    private let state = Mutex(State())
 
-    // Stored for creating per-connection contexts
-    private let bridge: HAPBridge
-    private let setupCode: String
-    private let identity: HAPIdentity
-    private let pairingStore: any PairingStore
-    private let deviceID: String
-    // Set after init by AppleHAPService.start() — must be configured before
-    // any connection can trigger a pairing change.
-    var onPairingChange: (@Sendable () async -> Void)?
-
-    private var _port: UInt16 = 0
-
-    public var port: UInt16 {
-        lock.withLock { _port }
+    private struct State {
+        var listener: NWListener?
+        var port: UInt16 = 0
     }
 
+    /// - Parameters:
+    ///   - host: The local address to listen on, or `nil` for every interface.
     public init(
         bridge: HAPBridge,
         setupCode: String,
         identity: HAPIdentity,
         pairingStore: any PairingStore,
         deviceID: String,
+        host: String? = nil,
         logger: Logger = Logger(label: "hap.apple.tcp")
     ) {
-        self.bridge = bridge
-        self.setupCode = setupCode
-        self.identity = identity
-        self.pairingStore = pairingStore
-        self.deviceID = deviceID
+        self.connections = HAPConnectionRegistry(
+            configuration: HAPConnectionConfiguration(
+                bridge: bridge,
+                setupCode: setupCode,
+                identity: identity,
+                pairingStore: pairingStore,
+                deviceID: deviceID
+            ),
+            logger: logger
+        )
+        self.host = host
         self.logger = logger
     }
 
     // MARK: - HAPServer
 
+    public var port: UInt16 { listeningPort }
+
+    public var listeningPort: UInt16 {
+        state.withLock { $0.port }
+    }
+
+    /// Listen on `port`. A server already listening closes its old listener first
+    /// (open connections stay open).
     public func start(port: UInt16) async throws {
+        let previous = state.withLock { state in
+            defer { state.listener = nil; state.port = 0 }
+            return state.listener
+        }
+        if let previous {
+            logger.debug("HAP server restarting: closing the previous listener")
+            await Self.cancelAndWait(previous)
+        }
+        connections.reopen()
+
         let params = NWParameters.tcp
+        let listenPort: NWEndpoint.Port = port == 0 ? .any : NWEndpoint.Port(rawValue: port)!
         let listener: NWListener
-        if port == 0 {
+        if let host {
+            params.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(host), port: listenPort)
+            listener = try NWListener(using: params)
+        } else if port == 0 {
             listener = try NWListener(using: params)
         } else {
-            listener = try NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!)
+            listener = try NWListener(using: params, on: listenPort)
         }
 
         listener.newConnectionHandler = { [weak self] connection in
             self?.handleNewConnection(connection)
         }
 
-        // Set the state handler BEFORE start() to eliminate the race where .ready
-        // fires between start() and a second handler assignment.
-        // The continuation is wrapped in a one-shot box because multiple states
-        // (.ready then .cancelled) can fire over the listener's lifetime — only
-        // the first resume is valid.
+        // Multiple states (.ready then .cancelled) can fire over the listener's
+        // lifetime — only the first may resume the continuation.
+        let resumed = Mutex(false)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            // One-shot wrapper: the first resume() consumes the continuation;
-            // subsequent calls are no-ops.  Safe without a lock because
-            // stateUpdateHandler is always called on the listener's serial queue.
-            class ContinuationBox: @unchecked Sendable {
-                var continuation: CheckedContinuation<Void, Error>?
-                init(_ continuation: CheckedContinuation<Void, Error>) {
-                    self.continuation = continuation
+            let resume: @Sendable (Result<Void, Error>) -> Void = { result in
+                let first = resumed.withLock { done in
+                    defer { done = true }
+                    return !done
                 }
-                func resume() {
-                    continuation?.resume()
-                    continuation = nil
-                }
-                func resume(throwing error: Error) {
-                    continuation?.resume(throwing: error)
-                    continuation = nil
-                }
+                if first { continuation.resume(with: result) }
             }
-            let box = ContinuationBox(continuation)
 
             listener.stateUpdateHandler = { [weak self] state in
                 guard let self else { return }
                 switch state {
                 case .ready:
                     if let actualPort = listener.port?.rawValue {
-                        self.lock.withLock { self._port = actualPort }
+                        self.state.withLock { $0.port = actualPort }
                         self.logger.info("HAP server listening on port \(actualPort)")
                     }
-                    box.resume()
+                    resume(.success(()))
                 case .failed(let error):
                     self.logger.error("HAP listener failed: \(error)")
-                    box.resume(throwing: error)
+                    listener.cancel()
+                    resume(.failure(error))
                 case .cancelled:
                     self.logger.debug("HAP listener cancelled")
-                    box.resume(throwing: HAPError.unavailable)
+                    resume(.failure(HAPError.unavailable))
                 default:
                     break
                 }
@@ -257,132 +122,130 @@ public final class AppleTCPServer: HAPServer, @unchecked Sendable {
             listener.start(queue: .global(qos: .userInitiated))
         }
 
-        self.lock.withLock { self.listener = listener }
+        state.withLock { $0.listener = listener }
     }
 
     public func stop() async {
-        let (currentListener, currentConnections) = lock.withLock {
-            let l = self.listener
-            let c = self.connections
-            self.listener = nil
-            self.connections.removeAll()
-            self.contexts.removeAll()
-            return (l, c)
+        let listener = state.withLock { state in
+            let listener = state.listener
+            state.listener = nil
+            return listener
         }
-
-        for (_, connection) in currentConnections {
-            connection.cancel()
-        }
-        currentListener?.cancel()
+        if let listener { await Self.cancelAndWait(listener) }
+        await connections.closeAll()
         logger.info("HAP server stopped")
+    }
+
+    /// Cancel a listener and return once it has released its port.
+    private static func cancelAndWait(_ listener: NWListener) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let resumed = Mutex(false)
+            listener.stateUpdateHandler = { state in
+                switch state {
+                case .cancelled, .failed:
+                    let first = resumed.withLock { done in
+                        defer { done = true }
+                        return !done
+                    }
+                    if first { continuation.resume() }
+                default:
+                    break
+                }
+            }
+            // A listener that already failed or was cancelled reports nothing more.
+            switch listener.state {
+            case .cancelled, .failed:
+                let first = resumed.withLock { done in
+                    defer { done = true }
+                    return !done
+                }
+                if first { continuation.resume() }
+            default:
+                listener.cancel()
+            }
+        }
     }
 
     // MARK: - Connection Handling
 
-    private func handleNewConnection(_ connection: NWConnection) {
-        let connectionID = lock.withLock {
-            let id = nextConnectionID
-            nextConnectionID += 1
-            connections[id] = connection
-            contexts[id] = HAPConnectionContext(
-                bridge: bridge,
-                setupCode: setupCode,
-                identity: identity,
-                pairingStore: pairingStore,
-                deviceID: deviceID,
-                connectionID: id,
-                onPairingChange: self.onPairingChange
-            )
-            return id
-        }
-
+    private func handleNewConnection(_ nwConnection: NWConnection) {
+        let connectionLogger = logger
+        let connection = connections.open(
+            send: { data in
+                nwConnection.send(content: data, completion: .contentProcessed { error in
+                    if let error {
+                        connectionLogger.debug("HAP connection send error: \(error)")
+                    }
+                })
+            },
+            close: {
+                // Finish after anything already queued (a response announcing the
+                // close), then cancel; cancel outright if the peer never drains.
+                nwConnection.send(
+                    content: nil,
+                    contentContext: .finalMessage,
+                    isComplete: true,
+                    completion: .contentProcessed { _ in nwConnection.cancel() }
+                )
+                DispatchQueue.global().asyncAfter(deadline: .now() + 2) { nwConnection.cancel() }
+            }
+        )
+        let connectionID = connection.id
         logger.debug("New HAP connection \(connectionID)")
 
-        connection.stateUpdateHandler = { [weak self] state in
+        // Inbound chunks are handled one at a time, in arrival order.
+        let (chunks, continuation) = AsyncStream.makeStream(of: Data.self)
+        Task {
+            for await chunk in chunks {
+                await connection.receive(chunk)
+            }
+        }
+
+        let closed: @Sendable () -> Void = { [weak self] in
+            continuation.finish()
             guard let self else { return }
+            Task { await self.connections.remove(connectionID) }
+        }
+
+        nwConnection.stateUpdateHandler = { [logger] state in
             switch state {
             case .ready:
-                self.logger.debug("Connection \(connectionID) ready")
-                self.receiveData(connection: connection, connectionID: connectionID)
+                logger.debug("Connection \(connectionID) ready")
+                Self.receive(on: nwConnection, into: continuation, connectionID: connectionID, logger: logger)
             case .failed(let error):
-                self.logger.debug("Connection \(connectionID) failed: \(error)")
-                self.removeConnection(connectionID)
+                logger.debug("Connection \(connectionID) failed: \(error)")
+                nwConnection.cancel()
             case .cancelled:
-                self.logger.debug("Connection \(connectionID) cancelled")
-                self.removeConnection(connectionID)
+                logger.debug("Connection \(connectionID) cancelled")
+                closed()
             default:
                 break
             }
         }
 
-        connection.start(queue: .global(qos: .userInitiated))
+        nwConnection.start(queue: .global(qos: .userInitiated))
     }
 
-    private func receiveData(connection: NWConnection, connectionID: Int) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] content, _, isComplete, error in
-            guard let self else { return }
-
+    private static func receive(
+        on nwConnection: NWConnection,
+        into continuation: AsyncStream<Data>.Continuation,
+        connectionID: Int,
+        logger: Logger
+    ) {
+        nwConnection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { content, _, isComplete, error in
             if let data = content, !data.isEmpty {
-                Task {
-                    await self.processData(data: data, connection: connection, connectionID: connectionID)
-                }
+                continuation.yield(data)
             }
 
             if isComplete {
-                self.removeConnection(connectionID)
+                nwConnection.cancel()
             } else if let error {
-                self.logger.debug("Connection \(connectionID) receive error: \(error)")
-                self.removeConnection(connectionID)
+                logger.debug("Connection \(connectionID) receive error: \(error)")
+                nwConnection.cancel()
             } else {
-                self.receiveData(connection: connection, connectionID: connectionID)
+                receive(on: nwConnection, into: continuation, connectionID: connectionID, logger: logger)
             }
         }
-    }
-
-    private func processData(data: Data, connection: NWConnection, connectionID: Int) async {
-        guard let context = lock.withLock({ contexts[connectionID] }) else { return }
-
-        let responses = await context.process(incoming: data, logger: logger, connectionID: connectionID)
-        for responseData in responses {
-            connection.send(content: responseData, completion: .contentProcessed { [weak self] error in
-                if let error {
-                    self?.logger.debug("Connection \(connectionID) send error: \(error)")
-                }
-            })
-        }
-    }
-
-    private func removeConnection(_ connectionID: Int) {
-        let connection = lock.withLock {
-            contexts.removeValue(forKey: connectionID)
-            return connections.removeValue(forKey: connectionID)
-        }
-        connection?.cancel()
-
-        // Clean up event subscriptions for this connection
-        Task {
-            await bridge.unsubscribeAll(connectionID: connectionID)
-        }
-    }
-
-    // MARK: - Event Notifications
-
-    /// Send a pre-built EVENT/1.0 payload to a specific connection, encrypted
-    /// with that connection's session keys.
-    func sendEvent(_ eventData: Data, to connectionID: Int) async {
-        let (context, connection) = lock.withLock {
-            (contexts[connectionID], connections[connectionID])
-        }
-        guard let context, let connection else { return }
-
-        let encrypted = await context.encryptOutgoing(eventData, logger: logger, connectionID: connectionID)
-        guard let encrypted else { return }
-
-        connection.send(content: encrypted, completion: .contentProcessed { [weak self] error in
-            if let error {
-                self?.logger.debug("Connection \(connectionID) event send error: \(error)")
-            }
-        })
     }
 }
 #endif

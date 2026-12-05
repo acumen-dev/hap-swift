@@ -17,7 +17,7 @@ public actor PairVerifyStateMachine {
     private enum State {
         case idle
         case awaitingM3(sharedSecret: Data, accessoryEphemeralPublicKey: Data, controllerEphemeralPublicKey: Data)
-        case verified(readKey: SymmetricKey, writeKey: SymmetricKey)
+        case verified(readKey: SymmetricKey, writeKey: SymmetricKey, controllerID: String)
     }
 
     public init(identity: HAPIdentity, pairingStore: any PairingStore, deviceID: String) {
@@ -42,8 +42,16 @@ public actor PairVerifyStateMachine {
     }
 
     public func sessionKeys() -> (readKey: SymmetricKey, writeKey: SymmetricKey)? {
-        if case .verified(let readKey, let writeKey) = state {
+        if case .verified(let readKey, let writeKey, _) = state {
             return (readKey: readKey, writeKey: writeKey)
+        }
+        return nil
+    }
+
+    /// The pairing identifier of the controller that completed pair-verify, once M4 is sent.
+    public func verifiedControllerID() -> String? {
+        if case .verified(_, _, let controllerID) = state {
+            return controllerID
         }
         return nil
     }
@@ -133,8 +141,8 @@ public actor PairVerifyStateMachine {
         }
 
         // Look up controller public key
-        let identifierString = String(data: controllerIdentifier, encoding: .utf8) ?? ""
-        guard let controllerPublicKey = try await pairingStore.publicKey(for: identifierString) else {
+        guard let identifierString = String(data: controllerIdentifier, encoding: .utf8),
+              let controllerPublicKey = try await pairingStore.publicKey(for: identifierString) else {
             self.state = .idle
             return errorResponse(state: 4, error: .authentication)
         }
@@ -167,7 +175,7 @@ public actor PairVerifyStateMachine {
         //   session.writeKey (outgoing data to encrypt) = Control-Read  = derived.readKey
         let derived = HAPKeyDerivation.deriveSessionKeys(from: sharedSecret)
 
-        self.state = .verified(readKey: derived.writeKey, writeKey: derived.readKey)
+        self.state = .verified(readKey: derived.writeKey, writeKey: derived.readKey, controllerID: identifierString)
 
         return TLV8.encode([
             (type: TLV8Type.state.rawValue, value: Data([0x04])),

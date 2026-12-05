@@ -13,6 +13,8 @@ public actor PairingStateMachine {
     private let identity: HAPIdentity
     private let pairingStore: any PairingStore
     private let deviceID: String
+    private let gate: PairSetupGate
+    private let connectionID: Int
     private var state: State = .idle
     private let logger = Logger(label: "hap.pairing")
 
@@ -34,7 +36,18 @@ public actor PairingStateMachine {
         }
     }
 
-    public init(setupCode: String, identity: HAPIdentity, pairingStore: any PairingStore, deviceID: String) {
+    /// - Parameters:
+    ///   - gate: Shared by every connection to the accessory: one pair-setup at a
+    ///     time, and a limit on failed attempts.
+    ///   - connectionID: The connection this state machine belongs to.
+    public init(
+        setupCode: String,
+        identity: HAPIdentity,
+        pairingStore: any PairingStore,
+        deviceID: String,
+        gate: PairSetupGate = PairSetupGate(),
+        connectionID: Int = 0
+    ) {
         // HAP SRP uses the setup code in its display format (XXX-XX-XXX) including
         // dashes as the SRP password. All reference implementations (hap-nodejs,
         // HAP-python, esp-homekit) pass the formatted string with dashes to SRP.
@@ -42,6 +55,19 @@ public actor PairingStateMachine {
         self.identity = identity
         self.pairingStore = pairingStore
         self.deviceID = deviceID
+        self.gate = gate
+        self.connectionID = connectionID
+    }
+
+    /// Whether this pair-setup has completed (M6 sent).
+    public var isComplete: Bool {
+        if case .paired = state { return true }
+        return false
+    }
+
+    /// Release the gate if this connection holds it; call when the connection closes.
+    public func connectionClosed() {
+        gate.end(connectionID: connectionID)
     }
 
     public func handleRequest(_ data: Data) async throws -> Data {
@@ -64,7 +90,7 @@ public actor PairingStateMachine {
         logger.debug("handleRequest: iOS state=\(stateValue)")
 
         switch stateValue {
-        case 1: return try handleM1(items)
+        case 1: return try await handleM1(items)
         case 3: return try handleM3(items)
         case 5: return try await handleM5(items)
         default:
@@ -75,8 +101,15 @@ public actor PairingStateMachine {
 
     // MARK: - M1 → M2
 
-    private func handleM1(_ items: [TLV8.Item]) throws -> Data {
+    private func handleM1(_ items: [TLV8.Item]) async throws -> Data {
         logger.debug("M1: received (state=\(state.name))")
+
+        // An accessory that is already paired accepts no new pair-setup; further
+        // controllers are added by an admin over /pairings.
+        guard await !pairingStore.isPaired else {
+            logger.info("M1: refused — the accessory is already paired")
+            return errorResponse(state: 2, error: .unavailable)
+        }
 
         guard case .idle = state else {
             logger.warning("M1: wrong state — returning error (state=\(state.name))")
@@ -88,6 +121,17 @@ public actor PairingStateMachine {
            let method = methodItem.value.first, method != 0x00 {
             logger.warning("M1: unexpected method \(method) (expected 0x00)")
             return errorResponse(state: 2, error: .unknown)
+        }
+
+        switch gate.begin(connectionID: connectionID) {
+        case .admitted:
+            break
+        case .busy:
+            logger.info("M1: refused — another pair-setup is in progress")
+            return errorResponse(state: 2, error: .busy)
+        case .maxTries:
+            logger.warning("M1: refused — too many failed pair-setup attempts")
+            return errorResponse(state: 2, error: .maxTries)
         }
 
         let server = SRPServer(setupCode: setupCode)
@@ -115,7 +159,7 @@ public actor PairingStateMachine {
         guard let clientPublicKey = items.first(where: { $0.type == TLV8Type.publicKey.rawValue })?.value,
               let clientProof = items.first(where: { $0.type == TLV8Type.proof.rawValue })?.value else {
             logger.error("M3: missing publicKey or proof TLV items")
-            self.state = .error
+            fail()
             return errorResponse(state: 4, error: .authentication)
         }
 
@@ -136,7 +180,7 @@ public actor PairingStateMachine {
             ])
         } catch {
             logger.error("M3: proof REJECTED — \(error)")
-            self.state = .error
+            fail()
             return errorResponse(state: 4, error: .authentication)
         }
     }
@@ -153,7 +197,7 @@ public actor PairingStateMachine {
 
         guard let encryptedData = items.first(where: { $0.type == TLV8Type.encryptedData.rawValue })?.value else {
             logger.warning("M5: missing encryptedData TLV item")
-            self.state = .error
+            fail()
             return errorResponse(state: 6, error: .authentication)
         }
 
@@ -170,7 +214,7 @@ public actor PairingStateMachine {
             logger.debug("M5: decryption succeeded (\(decrypted.count) bytes plaintext)")
         } catch {
             logger.error("M5: decryption FAILED — \(error). encryptedData=\(encryptedData.count)B, sessionKey hash \(sessionKey.prefix(4).hexString)…")
-            self.state = .error
+            fail()
             return errorResponse(state: 6, error: .authentication)
         }
 
@@ -182,7 +226,7 @@ public actor PairingStateMachine {
               let controllerSignature = subItems.first(where: { $0.type == TLV8Type.signature.rawValue })?.value else {
             let types = subItems.map { $0.type }
             logger.error("M5: sub-TLV missing required items. Found types: \(types)")
-            self.state = .error
+            fail()
             return errorResponse(state: 6, error: .authentication)
         }
 
@@ -214,13 +258,13 @@ public actor PairingStateMachine {
             )
         } catch {
             logger.error("M5: signature verification threw — \(error)")
-            self.state = .error
+            fail()
             return errorResponse(state: 6, error: .authentication)
         }
 
         guard valid else {
             logger.error("M5: controller signature INVALID")
-            self.state = .error
+            fail()
             return errorResponse(state: 6, error: .authentication)
         }
 
@@ -228,7 +272,8 @@ public actor PairingStateMachine {
 
         // Store controller pairing
         let identifierString = String(data: controllerIdentifier, encoding: .utf8) ?? controllerIdentifier.hexString
-        try await pairingStore.store(controllerIdentifier: identifierString, publicKey: controllerPublicKey)
+        // The controller that runs pair-setup is the accessory's first admin.
+        try await pairingStore.store(controllerIdentifier: identifierString, publicKey: controllerPublicKey, isAdmin: true)
 
         // Build M6 response
         // Derive AccessoryX for signature
@@ -270,6 +315,7 @@ public actor PairingStateMachine {
         let encrypted = try HAPEncryption.encrypt(plaintext: subTLV, key: encKey, nonce: m6Nonce)
 
         self.state = .paired
+        gate.end(connectionID: connectionID)
         logger.info("Pair-setup complete — controller \(identifierString)")
 
         return TLV8.encode([
@@ -279,6 +325,12 @@ public actor PairingStateMachine {
     }
 
     // MARK: - Helpers
+
+    /// A failed authentication: counted against the attempt limit, and the gate released.
+    private func fail() {
+        state = .error
+        gate.fail(connectionID: connectionID)
+    }
 
     private func errorResponse(state: UInt8, error: TLV8ErrorCode) -> Data {
         TLV8.encode([

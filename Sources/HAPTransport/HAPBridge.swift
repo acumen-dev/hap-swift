@@ -93,14 +93,23 @@ public actor HAPBridge {
     /// Maps "aid.iid" → set of connection IDs that subscribed to events.
     private var subscriptions: [String: Set<Int>] = [:]
 
+    /// Connections that have closed. A subscription that arrives for one after
+    /// ``unsubscribeAll(connectionID:)`` (a request still in flight when the
+    /// connection dropped) is ignored. Connection IDs are never reused.
+    private var retiredConnections: Set<Int> = []
+
     /// Called when a characteristic value changes and subscribers exist.
     /// Parameters: set of connection IDs, serialised EVENT/1.0 payload (pre-JSON,
     /// needs encryption per-connection).
-    private var onCharacteristicChange: (@Sendable (_ subscribers: Set<Int>, _ eventData: Data) async -> Void)?
+    private var onCharacteristicChange: (@Sendable (_ subscribers: Set<Int>, _ eventData: Data) -> Void)?
 
     /// Set the handler called when a subscribed characteristic value changes.
+    ///
+    /// The handler is called synchronously, on the bridge, for each change in the
+    /// order the changes were made, so it must queue the event and return without
+    /// blocking. Notifications for a characteristic therefore reach a connection in order.
     public func setCharacteristicChangeHandler(
-        _ handler: @escaping @Sendable (_ subscribers: Set<Int>, _ eventData: Data) async -> Void
+        _ handler: @escaping @Sendable (_ subscribers: Set<Int>, _ eventData: Data) -> Void
     ) {
         onCharacteristicChange = handler
     }
@@ -241,12 +250,20 @@ public actor HAPBridge {
         return nil
     }
 
+    /// Write a value a controller sent, converted to the characteristic's format
+    /// (see ``HAPCharacteristicValue/coerced(to:)``), and pass the converted value to
+    /// the write handler.
+    ///
+    /// - Throws: `HAPError.notFound`, `HAPError.readOnly`, or `HAPError.invalidValue`
+    ///   when the value can't be a value of the characteristic's format. Nothing is
+    ///   written in any of those cases.
     public func writeCharacteristic(aid: UInt64, iid: UInt64, value: HAPCharacteristicValue) async throws {
         guard var accessory = accessories[aid] else {
             throw HAPError.notFound
         }
 
         var found = false
+        var coerced = value
         for serviceIndex in 0 ..< accessory.services.count {
             for charIndex in 0 ..< accessory.services[serviceIndex].characteristics.count {
                 if accessory.services[serviceIndex].characteristics[charIndex].iid == iid {
@@ -254,7 +271,11 @@ public actor HAPBridge {
                         throw HAPError.readOnly
                     }
                     let char = accessory.services[serviceIndex].characteristics[charIndex]
-                    accessory.services[serviceIndex].characteristics[charIndex].value = value.clamped(
+                    guard let typed = value.coerced(to: char.format) else {
+                        throw HAPError.invalidValue
+                    }
+                    coerced = typed
+                    accessory.services[serviceIndex].characteristics[charIndex].value = typed.clamped(
                         minValue: char.minValue, maxValue: char.maxValue
                     )
                     found = true
@@ -269,7 +290,7 @@ public actor HAPBridge {
 
         let key = Self.handlerKey(aid: aid, iid: iid)
         if let handler = writeHandlers[key] {
-            try await handler(value)
+            try await handler(coerced)
         }
     }
 
@@ -310,6 +331,10 @@ public actor HAPBridge {
     // MARK: - Event Subscriptions
 
     public func subscribe(connectionID: Int, aid: UInt64, iid: UInt64) {
+        guard !retiredConnections.contains(connectionID) else {
+            logger.debug("Event subscribe ignored: connection \(connectionID) has closed")
+            return
+        }
         let key = Self.handlerKey(aid: aid, iid: iid)
         subscriptions[key, default: []].insert(connectionID)
         logger.debug("Event subscribe: connection \(connectionID) → aid=\(aid) iid=\(iid)")
@@ -320,11 +345,18 @@ public actor HAPBridge {
         subscriptions[key]?.remove(connectionID)
     }
 
-    /// Remove all subscriptions for a disconnected connection.
+    /// Remove all subscriptions for a disconnected connection, and ignore any
+    /// subscription that arrives for it later.
     public func unsubscribeAll(connectionID: Int) {
+        retiredConnections.insert(connectionID)
         for key in subscriptions.keys {
             subscriptions[key]?.remove(connectionID)
         }
+    }
+
+    /// The connections subscribed to a characteristic's events.
+    public func subscribers(aid: UInt64, iid: UInt64) -> Set<Int> {
+        subscriptions[Self.handlerKey(aid: aid, iid: iid)] ?? []
     }
 
     private func notifySubscribers(aid: UInt64, iid: UInt64, value: HAPCharacteristicValue) {
@@ -340,8 +372,7 @@ public actor HAPBridge {
 
         logger.debug("Event notify: aid=\(aid) iid=\(iid) value=\(value) → \(subscribers.count) subscriber(s)")
         let eventData = Self.buildEventPayload(aid: aid, iid: iid, value: value)
-        let subs = subscribers
-        Task { await handler(subs, eventData) }
+        handler(subscribers, eventData)
     }
 
     /// Build the raw HTTP bytes for a HAP EVENT/1.0 message.

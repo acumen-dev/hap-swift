@@ -1,13 +1,13 @@
 {
-  "originHash" : "fbccd5c9ba10e7ba74d2cc2ce1489490af3bd8cf1e05d735bb7103d8a74cabb8",
+  "originHash" : "7bc6db9b4109d3f28026b4fc412f41788a1e0284d7af5e656e9c7a1b870ac433",
   "pins" : [
     {
       "identity" : "mdns-swift",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/acumen-dev/mdns-swift.git",
       "state" : {
-        "revision" : "ab8a6272ebe2a3e29ea55de78124ac49850088cb",
-        "version" : "1.0.2"
+        "revision" : "0193725346d4a1c3cb9bee4f983a2d8ee7c1f833",
+        "version" : "1.2.1"
       }
     },
     {
