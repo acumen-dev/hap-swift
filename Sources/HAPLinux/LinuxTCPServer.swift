@@ -5,150 +5,184 @@ import Foundation
 import Logging
 import NIOCore
 import NIOPosix
+import Synchronization
 import HAPCore
 import HAPCrypto
 import HAPTransport
 
 // MARK: - LinuxTCPServer
 
-public final class LinuxTCPServer: HAPServer, @unchecked Sendable {
-    private let lock = NSLock()
-    private let group: MultiThreadedEventLoopGroup
-    private var channel: Channel?
+/// HAP TCP server on SwiftNIO. Each accepted connection is handled by a
+/// ``HAPConnection`` from ``connections``.
+public final class LinuxTCPServer: HAPServer, HAPConnectionServer, Sendable {
+    public let connections: HAPConnectionRegistry
+    private let host: String
+    private let group: any EventLoopGroup
     private let logger: Logger
-    private let characteristicProtocol: CharacteristicProtocol
-    private var _port: UInt16 = 0
+    private let state = Mutex(State())
 
-    public var port: UInt16 {
-        lock.withLock { _port }
+    private struct State {
+        var channel: (any Channel)?
+        var port: UInt16 = 0
     }
 
+    /// - Parameters:
+    ///   - host: The local address to listen on. The default, `"::"`, is every
+    ///     interface over IPv6 and IPv4; where IPv6 is unavailable the server
+    ///     falls back to `"0.0.0.0"`.
+    ///   - group: The event loops to run on. Defaults to the process-wide
+    ///     `MultiThreadedEventLoopGroup.singleton`, which is never shut down here.
     public init(
         bridge: HAPBridge,
         setupCode: String,
         identity: HAPIdentity,
         pairingStore: any PairingStore,
         deviceID: String,
+        host: String = "::",
+        group: (any EventLoopGroup)? = nil,
         logger: Logger = Logger(label: "hap.linux.tcp")
     ) {
-        self.group = MultiThreadedEventLoopGroup(numberOfThreads: System.coreCount)
+        self.connections = HAPConnectionRegistry(
+            configuration: HAPConnectionConfiguration(
+                bridge: bridge,
+                setupCode: setupCode,
+                identity: identity,
+                pairingStore: pairingStore,
+                deviceID: deviceID
+            ),
+            logger: logger
+        )
+        self.host = host
+        self.group = group ?? MultiThreadedEventLoopGroup.singleton
         self.logger = logger
-
-        let pairingStateMachine = PairingStateMachine(
-            setupCode: setupCode, identity: identity, pairingStore: pairingStore, deviceID: deviceID
-        )
-        let pairVerifyStateMachine = PairVerifyStateMachine(
-            identity: identity, pairingStore: pairingStore, deviceID: deviceID
-        )
-        self.characteristicProtocol = CharacteristicProtocol(
-            bridge: bridge,
-            pairingStateMachine: pairingStateMachine,
-            pairVerifyStateMachine: pairVerifyStateMachine,
-            pairingStore: pairingStore,
-            identity: identity
-        )
     }
 
     // MARK: - HAPServer
 
+    public var port: UInt16 { listeningPort }
+
+    public var listeningPort: UInt16 {
+        state.withLock { $0.port }
+    }
+
+    /// Listen on `port`. A server already listening closes its old listener first
+    /// (open connections stay open).
     public func start(port: UInt16) async throws {
-        let bootstrap = ServerBootstrap(group: group)
-            .serverChannelOption(.backlog, value: 256)
-            .serverChannelOption(.socketOption(.so_reuseaddr), value: 1)
-            .childChannelInitializer { [characteristicProtocol, logger] channel in
-                channel.pipeline.addHandler(
-                    HAPChannelHandler(
-                        characteristicProtocol: characteristicProtocol,
-                        logger: logger
-                    )
-                )
-            }
-            .childChannelOption(.socketOption(.so_reuseaddr), value: 1)
-            .childChannelOption(.maxMessagesPerRead, value: 16)
+        let previous = state.withLock { state in
+            defer { state.channel = nil; state.port = 0 }
+            return state.channel
+        }
+        if let previous {
+            logger.debug("HAP server restarting: closing the previous listener")
+            try? await previous.close()
+        }
+        connections.reopen()
 
-        let channel = try await bootstrap.bind(host: "::", port: Int(port)).get()
-
-        if let localAddress = channel.localAddress, let actualPort = localAddress.port {
-            lock.withLock { self._port = UInt16(actualPort) }
-            logger.info("HAP server listening on port \(actualPort)")
+        let channel: any Channel
+        do {
+            channel = try await bind(host: host, port: port)
+        } catch where host == "::" {
+            logger.debug("HAP server could not bind [::]:\(port) (\(error)); trying 0.0.0.0")
+            channel = try await bind(host: "0.0.0.0", port: port)
         }
 
-        lock.withLock { self.channel = channel }
+        let actualPort = channel.localAddress?.port.map { UInt16($0) } ?? 0
+        state.withLock { state in
+            state.channel = channel
+            state.port = actualPort
+        }
+        logger.info("HAP server listening on port \(actualPort)")
     }
 
     public func stop() async {
-        let currentChannel = lock.withLock {
-            let ch = self.channel
-            self.channel = nil
-            return ch
+        let channel = state.withLock { state in
+            let channel = state.channel
+            state.channel = nil
+            return channel
         }
-
-        try? await currentChannel?.close()
-        try? await group.shutdownGracefully()
+        try? await channel?.close()
+        await connections.closeAll()
         logger.info("HAP server stopped")
+    }
+
+    // MARK: - Private
+
+    private func bind(host: String, port: UInt16) async throws -> any Channel {
+        let connections = self.connections
+        let logger = self.logger
+        return try await ServerBootstrap(group: group)
+            .serverChannelOption(.backlog, value: 256)
+            .serverChannelOption(.socketOption(.so_reuseaddr), value: 1)
+            .childChannelOption(.tcpOption(.tcp_nodelay), value: 1)
+            .childChannelOption(.maxMessagesPerRead, value: 16)
+            .childChannelInitializer { channel in
+                channel.eventLoop.makeCompletedFuture {
+                    try channel.pipeline.syncOperations.addHandler(
+                        HAPChannelHandler(connections: connections, logger: logger)
+                    )
+                }
+            }
+            .bind(host: host, port: Int(port))
+            .get()
     }
 }
 
 // MARK: - HAPChannelHandler
 
-private final class HAPChannelHandler: ChannelInboundHandler, @unchecked Sendable {
+/// Bridges one NIO child channel to a ``HAPConnection``. Used only on its
+/// channel's event loop.
+private final class HAPChannelHandler: ChannelInboundHandler {
     typealias InboundIn = ByteBuffer
-    typealias OutboundOut = ByteBuffer
 
-    private let characteristicProtocol: CharacteristicProtocol
+    private let connections: HAPConnectionRegistry
     private let logger: Logger
-    private var buffer = Data()
+    private var connectionID: Int?
+    private var chunks: AsyncStream<Data>.Continuation?
 
-    init(characteristicProtocol: CharacteristicProtocol, logger: Logger) {
-        self.characteristicProtocol = characteristicProtocol
+    init(connections: HAPConnectionRegistry, logger: Logger) {
+        self.connections = connections
         self.logger = logger
     }
 
-    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
-        var buf = unwrapInboundIn(data)
-        if let bytes = buf.readBytes(length: buf.readableBytes) {
-            buffer.append(contentsOf: bytes)
-        }
+    func channelActive(context: ChannelHandlerContext) {
+        let channel = context.channel
+        let connection = connections.open(
+            send: { data in
+                channel.writeAndFlush(ByteBuffer(bytes: data), promise: nil)
+            },
+            close: {
+                channel.close(promise: nil)
+            }
+        )
+        connectionID = connection.id
+        logger.debug("New HAP connection \(connection.id)")
 
-        // Try to parse a complete HTTP request
-        guard let request = HTTPProtocol.parseRequest(from: buffer) else {
-            return
-        }
-
-        buffer = Data()
-
-        // Use an EventLoopPromise to bridge async work back to the event loop
-        // without capturing ChannelHandlerContext across isolation boundaries.
-        let promise = context.eventLoop.makePromise(of: Data.self)
-        let proto = self.characteristicProtocol
-        let log = self.logger
-        promise.completeWithTask {
-            do {
-                let response = try await proto.handleRequest(request)
-                return HTTPProtocol.serializeResponse(response)
-            } catch {
-                log.error("Request handling error: \(error)")
-                let errorResponse = HTTPProtocol.errorResponse(status: 500, message: "Internal Server Error")
-                return HTTPProtocol.serializeResponse(errorResponse)
+        // Inbound chunks are handled one at a time, in arrival order.
+        let (stream, continuation) = AsyncStream.makeStream(of: Data.self)
+        chunks = continuation
+        Task {
+            for await chunk in stream {
+                await connection.receive(chunk)
             }
         }
-        promise.futureResult.whenComplete { [weak self] result in
-            guard let self else { return }
-            let responseData: Data
-            switch result {
-            case .success(let data): responseData = data
-            case .failure:
-                let err = HTTPProtocol.errorResponse(status: 500, message: "Internal Server Error")
-                responseData = HTTPProtocol.serializeResponse(err)
-            }
-            var outBuf = context.channel.allocator.buffer(capacity: responseData.count)
-            outBuf.writeBytes(responseData)
-            context.writeAndFlush(self.wrapOutboundOut(outBuf), promise: nil)
-        }
+
+        context.fireChannelActive()
     }
 
-    func channelReadComplete(context: ChannelHandlerContext) {
-        context.flush()
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        let buffer = unwrapInboundIn(data)
+        chunks?.yield(Data(buffer.readableBytesView))
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        chunks?.finish()
+        chunks = nil
+        if let connectionID {
+            logger.debug("Connection \(connectionID) closed")
+            let connections = self.connections
+            Task { await connections.remove(connectionID) }
+        }
+        context.fireChannelInactive()
     }
 
     func errorCaught(context: ChannelHandlerContext, error: Error) {

@@ -206,12 +206,13 @@ public struct SRPServer: Sendable {
 
 // MARK: - SRPClient (for testing)
 
-struct SRPClient: Sendable {
-    let clientPublicKey: Data
+/// The controller side of SRP-6a, for driving pair-setup in tests.
+package struct SRPClient: Sendable {
+    package let clientPublicKey: Data
     private let clientPrivateKey: CryptoInt
     private let clientPublicKeyBigInt: CryptoInt
 
-    init() {
+    package init() {
         let a = CryptoInt(generateRandomBytes(count: 32))
         let A = CryptoInt.modPow(base: SRPConstants.g, exponent: a, modulus: SRPConstants.N)
 
@@ -230,7 +231,7 @@ struct SRPClient: Sendable {
         self.clientPublicKey = A.paddedData(to: SRPConstants.paddedLength)
     }
 
-    func processServerChallenge(
+    package func processServerChallenge(
         serverPublicKey serverPublicKeyData: Data,
         salt: Data,
         setupCode: String

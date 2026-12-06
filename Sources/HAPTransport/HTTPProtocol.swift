@@ -103,6 +103,56 @@ public enum HTTPProtocol {
         return HTTPRequest(method: method, path: path, headers: headers, body: body)
     }
 
+    // MARK: - Parse Request Prefix
+
+    /// The outcome of reading one request from the front of a buffer.
+    public enum ParsedRequest: Sendable {
+        /// More bytes are needed.
+        case incomplete
+        /// The bytes can never become a valid request.
+        case malformed
+        /// A complete request and the number of bytes it occupied; anything after
+        /// them belongs to the next request.
+        case request(HTTPRequest, length: Int)
+    }
+
+    /// Read one request from the front of `data`, using `Content-Length` to find
+    /// its end. A request without `Content-Length` has no body.
+    public static func parseRequestPrefix(from data: Data) -> ParsedRequest {
+        let crlfcrlf = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        guard let separatorRange = data.range(of: crlfcrlf) else { return .incomplete }
+
+        let headerSection = data[data.startIndex ..< separatorRange.lowerBound]
+        guard let headerString = String(data: headerSection, encoding: .utf8) else { return .malformed }
+        let lines = headerString.components(separatedBy: "\r\n")
+        let requestLine = lines[0].split(separator: " ", maxSplits: 2)
+        guard requestLine.count >= 2 else { return .malformed }
+
+        var headers: [(name: String, value: String)] = []
+        var contentLength = 0
+        for line in lines.dropFirst() where !line.isEmpty {
+            guard let colonIndex = line.firstIndex(of: ":") else { return .malformed }
+            let name = String(line[..<colonIndex]).trimmingCharacters(in: .whitespaces)
+            let value = String(line[line.index(after: colonIndex)...]).trimmingCharacters(in: .whitespaces)
+            headers.append((name: name, value: value))
+            if name.lowercased() == "content-length" {
+                guard let length = Int(value), length >= 0 else { return .malformed }
+                contentLength = length
+            }
+        }
+
+        let bodyStart = separatorRange.upperBound
+        guard data.distance(from: bodyStart, to: data.endIndex) >= contentLength else { return .incomplete }
+        let bodyEnd = data.index(bodyStart, offsetBy: contentLength)
+        let request = HTTPRequest(
+            method: String(requestLine[0]),
+            path: String(requestLine[1]),
+            headers: headers,
+            body: Data(data[bodyStart ..< bodyEnd])
+        )
+        return .request(request, length: data.distance(from: data.startIndex, to: bodyEnd))
+    }
+
     // MARK: - Serialize Response
 
     public static func serializeResponse(_ response: HTTPResponse) -> Data {
@@ -144,6 +194,12 @@ public enum HTTPProtocol {
             headers: [],
             body: Data()
         )
+    }
+
+    /// 470 Connection Authorization Required: the request needs an encrypted
+    /// (pair-verified) connection.
+    public static func connectionAuthorizationRequiredResponse() -> HTTPResponse {
+        HTTPResponse(statusCode: 470, statusMessage: "Connection Authorization Required")
     }
 
     public static func noContentResponse() -> HTTPResponse {

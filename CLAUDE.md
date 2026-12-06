@@ -48,15 +48,28 @@ HAPSwift         — Umbrella re-export
 
 **HAPTransport** — Depends on `HAPCore`, `HAPCrypto`, `MDNSCore`.
 - `HAPServer` protocol — start/stop, delegate callbacks
-- `HAPSession` — per-connection encrypted state, read/write counters
+- `HAPSession` / `HAPSessionCipher` — encrypted session state, read/write counters (actor / value)
+- `HAPConnection` — one controller connection, independent of the socket: its own pair-setup and pair-verify state machines, the receive buffer, and the session cipher. Encrypt-then-send is one locked step, so a response and an event can't reach the wire out of counter order; the transport must call `receive(_:)` serially
+  - Before pair-verify only `POST /pair-setup` and `POST /pair-verify` are handled; anything else gets 470 and does nothing
+  - Inbound frames are decrypted into one stream and requests cut from it by `Content-Length`; a decrypt failure, a malformed request or an oversized buffer closes the connection
+  - Outbound data is split into 1024-byte frames (`HAPSessionCipher.encrypt`)
+  - After pair-verify it records the verified controller ID; `/pairings` (add, remove, list) requires that controller to be an admin, and removing a pairing closes its connections (removing the last admin removes every pairing and closes everything)
+- `PairSetupGate` — shared by a server's connections: one pair-setup at a time (`kTLVError_Busy`), `kTLVError_MaxTries` after 100 failures; a paired accessory answers M1 with `kTLVError_Unavailable`
+- `PairingStore` — keeps permissions (`store(…isAdmin:)`, `pairingRecords()`); conformers must implement both, there is deliberately no default that would drop the flag
+- `HAPConnectionRegistry` — a server's open connections: IDs, pairing-change callback, event fan-out, disconnect by controller, close-all on stop (a connection accepted after that is closed at once)
+- `HAPBridge.writeCharacteristic` converts each written value to the characteristic's format (`HAPCharacteristicValue.coerced(to:)`); a value it can't hold is `-70410` for that characteristic in a 207 response. Event notifications are delivered synchronously, in order
+- `HAPConnectionServer` protocol — what a platform transport provides (`connections`, `listeningPort`, `start`, `stop`)
+- `HAPBridgeService` — the platform-independent service: advertises, re-advertises on pairing and c# changes, routes characteristic events. `start` throws only `HAPServiceError.bindFailed`; an advertising failure is retried with backoff until it succeeds or the service stops, and nothing is advertised after `stop`. `AppleHAPService` and `LinuxHAPService` are thin wrappers over it with identical APIs; both take an optional `discovery:` (tests pass a fake)
 - `PairingStateMachine` — drives M1→M6 pairing exchange
 - `CharacteristicProtocol` — HTTP-like framing over TCP (GET /accessories, PUT /characteristics, etc.)
 - `HAPAdvertiser` — wraps `ServiceDiscovery` to advertise `_hap._tcp` with correct TXT records
 - `HAPBridge` — multi-accessory bridge (AID assignment, accessory database)
 
-**HAPApple / HAPLinux** — Platform TCP implementations.
-- `TCPServer` that accepts connections and creates `HAPSession` per connection
-- Uses `NWListener` (Apple) or SwiftNIO `ServerBootstrap` (Linux)
+**HAPApple / HAPLinux** — Platform TCP implementations; they differ only in sockets.
+- `AppleTCPServer` (`NWListener`) and `LinuxTCPServer` (SwiftNIO `ServerBootstrap` on `MultiThreadedEventLoopGroup.singleton`) hand each accepted connection to the registry and feed it inbound bytes in order
+- Both take a bind `host` (tests use `127.0.0.1`); `LinuxTCPServer` defaults to `::` and falls back to `0.0.0.0` where IPv6 is unavailable
+
+**Tests** — `HAPServerTests` runs one suite against every transport the platform has (NIO everywhere, Network.framework on Apple) over loopback, driven by `HAPControllerSimulator` from the `HAPTestSupport` target, with `RecordingServiceDiscovery` so nothing is advertised.
 
 ---
 
